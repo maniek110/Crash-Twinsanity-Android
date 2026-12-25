@@ -55,6 +55,11 @@ int AskedByVariable()
 
 bool Decide()
 {
+#if defined(__ANDROID__)
+    // Android has no desktop OpenGL 3.3: the game is drawn with Vulkan (SDL's GPU API), and only when this build has it
+    return Hw::VulkanBuilt();
+#endif
+
     if (const int asked = AskedByVariable(); asked >= 0)
     {
         return asked == 1 && Hw::VulkanBuilt();

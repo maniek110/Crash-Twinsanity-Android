@@ -24,6 +24,18 @@ extern "C"
 
 namespace
 {
+// A backtrace written to stderr: glibc's and macOS's execinfo.h; Android's backtrace() is only in API 33 and up, so an older
+// Android logs the frames' addresses without their names (and a crash's stack is in logcat's debuggerd report anyway)
+void WriteBacktrace(void** frames, int count)
+{
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 33
+    backtrace_symbols_fd(frames, backtrace(frames, count), 2);
+#else
+    (void)frames;
+    (void)count;
+#endif
+}
+
 #if defined(__aarch64__)
 constexpr uiptr LowMemoryLimit = NativeLowMemoryBytes;
 
@@ -387,7 +399,7 @@ void OnFault(int signal, siginfo_t* info, void* context)
     }
 #endif
     void* frames[48];
-    backtrace_symbols_fd(frames, backtrace(frames, 48), 2);
+    WriteBacktrace(frames, 48);
     struct sigaction& previous = g_Previous[signal == SIGBUS ? 1 : 0];
     sigaction(signal, &previous, nullptr);
 }
@@ -619,7 +631,7 @@ void OnFault(int signal, siginfo_t* info, void* context)
                                code[6], code[7]);
     ::write(2, message, static_cast<size_t>(length));
     void* frames[48];
-    backtrace_symbols_fd(frames, backtrace(frames, 48), 2);
+    WriteBacktrace(frames, 48);
     sigaction(signal, &g_Previous[signal == SIGBUS ? 1 : 0], nullptr);
 }
 
@@ -688,7 +700,7 @@ void NativeBadFree(void* memory, const void* pages, const void* pagesEnd)
         int length = std::snprintf(message, sizeof(message), "[native] a free of %p, outside the small pages %p-%p, left alone:\n", memory, pages, pagesEnd);
         ::write(2, message, static_cast<size_t>(length));
         void* frames[24];
-        backtrace_symbols_fd(frames, backtrace(frames, 24), 2);
+        WriteBacktrace(frames, 24);
     }
 }
 
@@ -704,7 +716,7 @@ void NativeHeapProblem(const char* what, void* memory)
     int length = std::snprintf(message, sizeof(message), "[native] heap: %s (%p):\n", what, memory);
     ::write(2, message, static_cast<size_t>(length));
     void* frames[16];
-    backtrace_symbols_fd(frames, backtrace(frames, 16), 2);
+    WriteBacktrace(frames, 16);
 }
 #endif
 

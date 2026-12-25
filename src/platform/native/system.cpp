@@ -14,6 +14,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -144,6 +145,10 @@ std::string Native::SettingsFolder()
 #if defined(_WIN32)
     // Windows: %APPDATA%\Crash Twinsanity, or in portable mode the User folder beside the program (portable.cpp)
     return PortableMode() ? PortableUserFolder() : AppDataSettingsFolder();
+#elif defined(__ANDROID__)
+    // Android: inside the app's internal files folder (getFilesDir()), which the user can also put the disc image in
+    const char* internal = SDL_GetAndroidInternalStoragePath();
+    return std::string(internal != nullptr && internal[0] != '\0' ? internal : ".") + "/Crash Twinsanity";
 #elif defined(__APPLE__)
     const char* home = std::getenv("HOME");
     return std::string(home != nullptr ? home : ".") + "/Library/Application Support/Crash Twinsanity";
@@ -155,8 +160,80 @@ std::string Native::SettingsFolder()
 #endif
 }
 
+#if defined(__ANDROID__)
+namespace
+{
+// Where the disc image is looked for on Android (there's no file dialog): the app's internal files folder (getFilesDir(), where
+// the settings folder is too), its external files folder (Android/data/<package>/files), and the shared Downloads folders an
+// image can be copied to. The first image that's the game's is taken
+std::vector<std::string> AndroidDiscImageFolders()
+{
+    std::vector<std::string> folders;
+    if (const char* internal = SDL_GetAndroidInternalStoragePath(); internal != nullptr && internal[0] != '\0')
+    {
+        folders.push_back(internal);
+        folders.push_back(std::string(internal) + "/Crash Twinsanity");
+    }
+
+    if (const char* external = SDL_GetAndroidExternalStoragePath(); external != nullptr && external[0] != '\0')
+    {
+        folders.push_back(external);
+    }
+
+    folders.push_back("/sdcard/Download");
+    folders.push_back("/storage/emulated/0/Download");
+    return folders;
+}
+
+bool IsDiscImageName(const std::filesystem::path& path)
+{
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+    return extension == ".iso" || extension == ".bin" || extension == ".img";
+}
+}
+#endif
+
 std::string Native::PickDiscImage()
 {
+#if defined(__ANDROID__)
+    // CheckOtherDiscImage checks a candidate with a handle of its own (as the options' disc change does), so an image that
+    // isn't the game's is passed over and the next one tried; only one that's the game's is remembered
+    for (const std::string& folder : AndroidDiscImageFolders())
+    {
+        std::error_code error;
+        std::vector<std::string> candidates;
+        for (const auto& entry : std::filesystem::directory_iterator(folder, error))
+        {
+            if (entry.is_regular_file(error) && IsDiscImageName(entry.path()))
+            {
+                candidates.push_back(entry.path().string());
+            }
+        }
+
+        std::sort(candidates.begin(), candidates.end());
+        for (const std::string& candidate : candidates)
+        {
+            std::string serial;
+            std::string problem = CheckOtherDiscImage(candidate, &serial);
+            if (problem.empty())
+            {
+                Log("disc image: %s (in %s)", LogPath(candidate).c_str(), LogPath(folder).c_str());
+                RememberDiscImage(candidate);
+                return candidate;
+            }
+
+            Log("disc image: %s (in %s) isn't one this program plays: %s", LogPath(candidate).c_str(), LogPath(folder).c_str(),
+                problem.c_str());
+        }
+    }
+
+    Log("disc image: no Crash Twinsanity disc image (.iso, .bin or .img) was found in the app's folders (%s) or Downloads: put "
+        "your own disc image in the app's files folder and start the game again",
+        LogPath(SettingsFolder()).c_str());
+    return {};
+#else
     struct Pick
     {
         bool done = false;
@@ -202,6 +279,7 @@ std::string Native::PickDiscImage()
     }
 
     return pick.path;
+#endif
 }
 
 void Native::LocalTime(std::time_t seconds, std::tm* local)
@@ -778,6 +856,13 @@ void Platform::System::Initialise()
                 continue;
             }
 
+#if defined(__ANDROID__)
+            // Android has no desktop OpenGL 3.3 its window could be drawn in with: only Vulkan (SDL's GPU API) shows the game
+            if (!vulkan)
+            {
+                continue;
+            }
+#endif
             if (vulkan != wanted)
             {
                 Native::Log("graphics: %s can't show the game here (%s): %s instead", wanted ? "Vulkan" : "OpenGL", failed.c_str(),
@@ -805,9 +890,16 @@ void Platform::System::Initialise()
         if (window == nullptr)
         {
             // (An end in order: graphics_start.txt goes, nothing to take at the next start that this one didn't try)
+#if defined(__ANDROID__)
+            Native::Fatal("the window can't show the game: %s (%s)",
+                          NativeGraphicsVulkanBuilt() ? "Vulkan couldn't make a device for the window"
+                                                      : "this build has no Vulkan backend (glslang wasn't built)",
+                          failed.c_str());
+#else
             Native::Fatal("the window can't show the game: %s (%s)",
                           NativeGraphicsVulkanBuilt() ? "neither OpenGL 3.3 nor Vulkan is there" : "OpenGL 3.3 isn't there",
                           failed.c_str());
+#endif
         }
 
         SDL_DestroyProperties(properties);

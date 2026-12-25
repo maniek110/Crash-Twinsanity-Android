@@ -1,3 +1,4 @@
+#if !defined(TWIN_NO_MOVIE)
 // The movies (Platform::Movie) natively: the PS2's player (src/platform/ps2/movie/player.cpp) with FFmpeg's MPEG-2 decoder in
 // the IPU's place. The PSS file is demultiplexed as libmpeg does it (pss.h); its pictures are decoded by libavcodec and turned
 // into RGB the way the IPU's colour conversion does it (PCSX2's IPU yuv2rgb_reference: its coefficients, the chroma of each 2x2
@@ -521,3 +522,5 @@ void Platform::Movie::Close(Player* player)
     Release(movie);
     player->movie = nullptr;
 }
+
+#endif // !defined(TWIN_NO_MOVIE)

@@ -1,0 +1,7 @@
+# The Android build's outputs and local settings (native/ANDROID.md)
+/.gradle/
+/build/
+/local.properties
+/app/build/
+/app/.cxx/
+/app/src/main/jniLibs/

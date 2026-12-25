@@ -11,6 +11,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#if defined(__ANDROID__)
+#include <cmath>
+#include <vector>
+#endif
 
 namespace
 {
@@ -245,6 +249,250 @@ bool WatchPadEvents(void*, SDL_Event* event)
 }
 }
 
+#if defined(__ANDROID__)
+namespace
+{
+// Android's touch controls (native/ANDROID.md): fingers on the screen act as a DualShock 2's left stick, right stick (the camera),
+// the four face buttons, the shoulders, the triggers and start. A control's place is given in the window's heights (x across is
+// the window's aspect: its width over its height), so the same layout fits every screen. A controller or an emulator's input
+// goes on top of it; $TWIN_TOUCH=0 turns the touch controls off
+struct TouchPoint
+{
+    f32 x = 0.0f;
+    f32 y = 0.0f;
+};
+
+enum class TouchRole : u8
+{
+    None,
+    LeftStick,
+    RightStick,
+};
+
+struct TouchFinger
+{
+    SDL_FingerID id = 0;
+    TouchRole role = TouchRole::None;
+    TouchPoint origin;
+    u32 button = 0;
+};
+
+// The fingers on the screen the last read knew, by their ids
+std::vector<TouchFinger> g_TouchFingers;
+
+struct TouchButtonZone
+{
+    f32 x;
+    f32 y;
+    f32 radius;
+    u32 button;
+};
+
+// The buttons' zones, in height units from the window's top left corner: the shoulders and triggers along the top, start in the
+// top middle, the face buttons in a diamond above the right stick (so the layout fits a 4:3 tablet and a wide phone alike)
+constexpr u32 TouchButtonCount = 9;
+constexpr f32 TouchButtonRadius = 0.058f;
+
+TouchButtonZone TouchButtonAt(f32 aspect, u32 index)
+{
+    switch (index)
+    {
+    case 0: return {0.34f, 0.18f, 0.060f, ButtonL1};
+    case 1: return {0.58f, 0.18f, 0.060f, ButtonL2};
+    case 2: return {aspect - 0.34f, 0.18f, 0.060f, ButtonR1};
+    case 3: return {aspect - 0.58f, 0.18f, 0.060f, ButtonR2};
+    case 4: return {aspect * 0.5f, 0.08f, 0.048f, ButtonStart};
+    case 5: return {aspect - 0.95f, 0.61f, TouchButtonRadius, ButtonCross};
+    case 6: return {aspect - 1.07f, 0.50f, TouchButtonRadius, ButtonSquare};
+    case 7: return {aspect - 0.83f, 0.50f, TouchButtonRadius, ButtonCircle};
+    default: return {aspect - 0.95f, 0.39f, TouchButtonRadius, ButtonTriangle};
+    }
+}
+
+struct TouchStickZone
+{
+    f32 x;
+    f32 y;
+    f32 radius;
+};
+
+// The sticks' centres: the left at the bottom left, the right at the bottom right (their pickup areas are 1.4 radii out)
+TouchStickZone TouchStickAt(f32 aspect, TouchRole role)
+{
+    return role == TouchRole::LeftStick ? TouchStickZone{0.50f, 0.72f, 0.15f} : TouchStickZone{aspect - 0.50f, 0.76f, 0.15f};
+}
+
+f32 TouchDistanceSquared(TouchPoint a, TouchPoint b)
+{
+    f32 dx = a.x - b.x;
+    f32 dy = a.y - b.y;
+    return dx * dx + dy * dy;
+}
+
+// A stick's axis value (0-255, 128 centred) from its deflection (-1 to 1, up and left negative), with a small dead zone
+u8 TouchAxis(f32 deflection)
+{
+    constexpr f32 DeadZone = 0.16f;
+    f32 magnitude = std::fabs(deflection);
+    if (magnitude <= DeadZone)
+    {
+        return StickMiddle;
+    }
+
+    f32 scaled = (magnitude - DeadZone) / (1.0f - DeadZone);
+    scaled = scaled > 1.0f ? 1.0f : scaled;
+    f32 value = 128.0f + (deflection < 0.0f ? -scaled : scaled) * 127.0f;
+    return static_cast<u8>(value < 0.0f ? 0.0f : value > 255.0f ? 255.0f : value + 0.5f);
+}
+
+bool TouchHeld(TouchRole role)
+{
+    for (const TouchFinger& finger : g_TouchFingers)
+    {
+        if (finger.role == role)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// The touch screen's state this read: the buttons pressed (the report's bits) added to the bound ones, and the sticks' axes
+// (0-255) where a touch is on them (-1 where none is: the gamepad's or the keys' stays)
+void ReadTouch(f32 aspect, u32* buttons, s32* leftX, s32* leftY, s32* rightX, s32* rightY)
+{
+    struct ActiveFinger
+    {
+        SDL_FingerID id;
+        TouchPoint point;
+    };
+    std::vector<ActiveFinger> active;
+    int devices = 0;
+    SDL_TouchID* touchDevices = SDL_GetTouchDevices(&devices);
+    for (int device = 0; device < devices; device++)
+    {
+        int count = 0;
+        SDL_Finger** fingers = SDL_GetTouchFingers(touchDevices[device], &count);
+        for (int i = 0; i < count; i++)
+        {
+            // (the fingers SDL lists are the ones on the screen now)
+            active.push_back({fingers[i]->id, {fingers[i]->x * aspect, fingers[i]->y}});
+        }
+
+        SDL_free(fingers);
+    }
+
+    SDL_free(touchDevices);
+    // A finger that lifted lets go of its button or stick
+    g_TouchFingers.erase(std::remove_if(g_TouchFingers.begin(), g_TouchFingers.end(),
+                                        [&active](const TouchFinger& finger) {
+                                            return std::none_of(active.begin(), active.end(),
+                                                                [&finger](const ActiveFinger& now) { return now.id == finger.id; });
+                                        }),
+                         g_TouchFingers.end());
+    // The sticks' values from the fingers that landed on them; a new finger is put on its control by where it landed (a stick
+    // first, a button in its circle next; elsewhere nothing)
+    *leftX = *leftY = *rightX = *rightY = -1;
+    for (const ActiveFinger& now : active)
+    {
+        TouchFinger* finger = nullptr;
+        for (TouchFinger& known : g_TouchFingers)
+        {
+            if (known.id == now.id)
+            {
+                finger = &known;
+                break;
+            }
+        }
+
+        if (finger == nullptr)
+        {
+            TouchFinger added;
+            added.id = now.id;
+            // A button's circle first, then a stick the finger landed near (the buttons' circles win where the pickup areas meet)
+            for (u32 index = 0; index < TouchButtonCount; index++)
+            {
+                TouchButtonZone zone = TouchButtonAt(aspect, index);
+                if (TouchDistanceSquared(now.point, {zone.x, zone.y}) <= zone.radius * zone.radius)
+                {
+                    added.button = zone.button;
+                    break;
+                }
+            }
+
+            if (added.button == 0)
+            {
+                for (const TouchRole role : {TouchRole::LeftStick, TouchRole::RightStick})
+                {
+                    TouchStickZone zone = TouchStickAt(aspect, role);
+                    f32 reach = zone.radius * 1.4f;
+                    if (TouchDistanceSquared(now.point, {zone.x, zone.y}) <= reach * reach && !TouchHeld(role))
+                    {
+                        added.role = role;
+                        added.origin = now.point;
+                        break;
+                    }
+                }
+            }
+
+            g_TouchFingers.push_back(added);
+            finger = &g_TouchFingers.back();
+        }
+
+        *buttons |= finger->button;
+        if (finger->role == TouchRole::None)
+        {
+            continue;
+        }
+
+        TouchStickZone zone = TouchStickAt(aspect, finger->role);
+        f32 dx = (now.point.x - finger->origin.x) / zone.radius;
+        f32 dy = (now.point.y - finger->origin.y) / zone.radius;
+        dx = dx < -1.0f ? -1.0f : dx > 1.0f ? 1.0f : dx;
+        dy = dy < -1.0f ? -1.0f : dy > 1.0f ? 1.0f : dy;
+        if (finger->role == TouchRole::LeftStick)
+        {
+            *leftX = TouchAxis(dx);
+            *leftY = TouchAxis(dy);
+        }
+        else
+        {
+            *rightX = TouchAxis(dx);
+            *rightY = TouchAxis(dy);
+        }
+    }
+}
+
+// The window's shape (its width over its height), from the focused window or the first one: false before there's one
+bool TouchAspect(f32* aspect)
+{
+    SDL_Window* window = SDL_GetKeyboardFocus();
+    if (window == nullptr)
+    {
+        int count = 0;
+        SDL_Window** windows = SDL_GetWindows(&count);
+        if (windows != nullptr && count > 0)
+        {
+            window = windows[0];
+        }
+
+        SDL_free(windows);
+    }
+
+    int width = 0;
+    int height = 0;
+    if (window == nullptr || !SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0)
+    {
+        return false;
+    }
+
+    *aspect = static_cast<f32>(width) / static_cast<f32>(height);
+    return true;
+}
+}
+#endif
+
 s32 Platform::Pads::Read(s32 port, s32 slot, u8* data)
 {
     if (!g_Watching)
@@ -292,6 +540,35 @@ s32 Platform::Pads::Read(s32 port, s32 slot, u8* data)
     pressure[PressureL2] = bound.l2Pressure;
     pressure[PressureR2] = bound.r2Pressure;
     u8 rightX = bound.rightX, rightY = bound.rightY, leftX = bound.leftX, leftY = bound.leftY;
+
+#if defined(__ANDROID__)
+    // The touch screen's fingers on top of the bound keys and controller ($TWIN_TOUCH=0 turns them off; pads.cpp's ReadTouch)
+    if (const char* touch = std::getenv("TWIN_TOUCH"); touch == nullptr || touch[0] != '0')
+    {
+        f32 aspect = 0.0f;
+        if (TouchAspect(&aspect))
+        {
+            s32 touchLeftX = -1;
+            s32 touchLeftY = -1;
+            s32 touchRightX = -1;
+            s32 touchRightY = -1;
+            u32 touchButtons = 0;
+            ReadTouch(aspect, &touchButtons, &touchLeftX, &touchLeftY, &touchRightX, &touchRightY);
+            buttons |= touchButtons;
+            if (touchLeftX >= 0)
+            {
+                leftX = static_cast<u8>(touchLeftX);
+                leftY = static_cast<u8>(touchLeftY);
+            }
+
+            if (touchRightX >= 0)
+            {
+                rightX = static_cast<u8>(touchRightX);
+                rightY = static_cast<u8>(touchRightY);
+            }
+        }
+    }
+#endif
 
     // The digital buttons' pressures: fully pressed (the triggers have their own when a gamepad gives them)
     for (const PressureOf& of : Pressures)

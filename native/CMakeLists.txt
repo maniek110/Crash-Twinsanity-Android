@@ -8,6 +8,16 @@ cmake_minimum_required(VERSION 3.24)
 project(TwinsanityNative VERSION 1.4.1 LANGUAGES CXX)
 
 set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
+if(ANDROID)
+    # Android (native/ANDROID.md): the NDK's CMake toolchain builds the game as a shared library (libtwinsanity.so) that the
+    # app's SDLActivity loads. SDL3, glslang (the Vulkan backend's GLSL to SPIR-V) and FFmpeg (optional: without it the movies
+    # are left out) are prebuilt for Android (native/tools/build_android.py builds and installs them here)
+    set(TWIN_ANDROID_DEPS ${ROOT}/build/android/deps CACHE PATH "Android: SDL3/glslang/FFmpeg built for Android")
+    list(APPEND CMAKE_PREFIX_PATH ${TWIN_ANDROID_DEPS}/sdl3-install ${TWIN_ANDROID_DEPS}/glslang-install)
+    # (the NDK's toolchain sets CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY: the packages' prefixes go in the find root path too)
+    list(APPEND CMAKE_FIND_ROOT_PATH ${TWIN_ANDROID_DEPS}/sdl3-install ${TWIN_ANDROID_DEPS}/glslang-install)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
 # C++26 like the PS2 build's gnu++26 (CMake doesn't know AppleClang has it and would fall back to C++23)
 set(CMAKE_CXX_EXTENSIONS ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -20,12 +30,33 @@ set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -gline-tables-only -DNDEBUG")
 set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
 
 find_package(SDL3 REQUIRED CONFIG)
-find_package(OpenGL REQUIRED)
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(ANDROID)
+    # Android draws the game with Vulkan through SDL's GPU API: no desktop OpenGL, and no Python codegen (the generated files
+    # come from the desktop native configure: below)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+else()
+    find_package(OpenGL REQUIRED)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+endif()
 # The movies' MPEG-2 pictures (src/platform/native/movie/): FFmpeg's libavcodec and libavutil. Our own LGPL 2.1, decode-only
 # build (native/tools/build_ffmpeg.sh, in build/native/ffmpeg/<os>-<arch>) when it's there, else the system's pkg-config one
 # (Homebrew's is GPL 3: an app carrying it can't be shared under the LGPL). See native/third_party/ffmpeg/README.md
-if(WIN32)
+if(ANDROID)
+    # Android: FFmpeg built for Android (native/tools/build_android.py's optional FFmpeg step) when TWIN_FFMPEG_DIR names it;
+    # without it the movies aren't played (movie/movie_stub.cpp, TWIN_NO_MOVIE)
+    set(TWIN_FFMPEG_DIR "" CACHE PATH "Android: an Android FFmpeg build to link (include/, lib/libavcodec.a, lib/libavutil.a)")
+    add_library(TwinFFmpeg INTERFACE)
+    if(TWIN_FFMPEG_DIR AND EXISTS "${TWIN_FFMPEG_DIR}/include/libavcodec/avcodec.h")
+        target_include_directories(TwinFFmpeg INTERFACE "${TWIN_FFMPEG_DIR}/include")
+        target_link_libraries(TwinFFmpeg INTERFACE "${TWIN_FFMPEG_DIR}/lib/libavcodec.a" "${TWIN_FFMPEG_DIR}/lib/libavutil.a")
+        set(TWIN_NO_MOVIE OFF)
+        message(STATUS "FFmpeg: ${TWIN_FFMPEG_DIR}")
+    else()
+        set(TWIN_NO_MOVIE ON)
+        message(STATUS "FFmpeg: none for Android: the game's movies aren't played (TWIN_NO_MOVIE)")
+    endif()
+    add_library(PkgConfig::FFMPEG ALIAS TwinFFmpeg)
+elseif(WIN32)
     # Windows: a prebuilt LGPL shared FFmpeg (BtbN's FFmpeg-Builds "win64-lgpl-shared": include/, lib/*.dll.a, bin/*.dll), no
     # pkg-config. native/WINDOWS.md
     # Our own decode-only LGPL 2.1 build (native/tools/build_ffmpeg.sh in Git Bash) when it's there, as on the other systems
@@ -130,6 +161,25 @@ file(GLOB_RECURSE PLATFORM_SOURCES CONFIGURE_DEPENDS ${ROOT}/src/platform/native
 set_source_files_properties(${ROOT}/src/platform/native/entry.cpp PROPERTIES
     COMPILE_DEFINITIONS "TWIN_PORT_VERSION=\"${PROJECT_VERSION}\"")
 
+# The retail data as C++, the script commands' layouts, the VU1/VU0 programs: generated on the desktop by the tools from the
+# split. Android reuses the files the desktop native configure made (native/tools/build_android.py runs that first; native/
+# ANDROID.md): the Android build can't run the desktop tools itself (they run the host's clang and need the retail split)
+if(ANDROID)
+    set(DATA_CPP ${ROOT}/build/native/data.cpp)
+    set(SCRIPT_LAYOUTS_CPP ${ROOT}/build/native/scriptlayouts.cpp)
+    set(VU1_PROGRAMS_CPP ${ROOT}/build/native/vu1programs.cpp)
+    foreach(shard RANGE 7)
+        list(APPEND VU1_PROGRAMS_CPP ${ROOT}/build/native/vu1programs_${shard}.cpp)
+    endforeach()
+    set(VU0_PROGRAMS_CPP ${ROOT}/build/native/vu0programs.cpp ${ROOT}/build/native/vu0programs_0.cpp ${ROOT}/build/native/vu0programs_1.cpp)
+    set(STUBS_CPP ${ROOT}/build/native/stubs.cpp)
+    foreach(generated ${DATA_CPP} ${SCRIPT_LAYOUTS_CPP} ${VU1_PROGRAMS_CPP} ${VU0_PROGRAMS_CPP} ${STUBS_CPP})
+        if(NOT EXISTS ${generated})
+            message(FATAL_ERROR "Android: ${generated} is missing: the desktop native configure makes it from the retail split "
+                "(native/ANDROID.md: run the desktop native configure once, then native/tools/build_android.py)")
+        endif()
+    endforeach()
+else()
 # The retail data as C++, made again when the split, the converter or the C++'s declarations change
 set(DATA_CPP ${ROOT}/build/native/data.cpp)
 # (and the other releases' maps, native/discs: their executables' bytes laid out as the PAL one's, THE LIST 31)
@@ -186,6 +236,7 @@ add_custom_command(
     DEPENDS ${ROOT}/native/tools/vu1_translate.py ${ROOT}/native/tools/vudecode.py ${ROOT}/assets/vutext.textbin.bin
     COMMENT "Translating VU0's programs"
     VERBATIM)
+endif()
 
 # The files defining explicit specializations' members keep line tables only in every build (see above)
 file(GLOB SPECIALIZING_SOURCES ${ROOT}/src/game/pools.cpp)
@@ -208,6 +259,7 @@ if(TWIN_EMULATION_LTO)
     set_property(SOURCE ${TWIN_EMULATION_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -flto=thin)
     set(TWIN_LTO_LINK -flto=thin)
 endif()
+if(NOT ANDROID)
 set(STUBS_CPP ${ROOT}/build/native/stubs.cpp)
 # The objects' list in a file (@file): it's longer than Windows' command lines
 set(STUBS_OBJECTS ${CMAKE_CURRENT_BINARY_DIR}/stub_objects.txt)
@@ -222,6 +274,7 @@ add_custom_command(
     COMMAND_EXPAND_LISTS
     VERBATIM
     COMMENT "Making the stand-ins for what the platform layer doesn't do yet")
+endif()
 # Windows: the RETAIL_N32 functions' addresses, for the calls through the retail vtables and pointers to go each function's way
 # (native/tools/sysv_functions.py, include/abi.h's CallEabi)
 set(TWIN_SYSV_CPP)
@@ -236,7 +289,12 @@ if(WIN32)
         COMMENT "Listing the functions the System V convention calls"
         VERBATIM)
 endif()
-add_executable(twinsanity $<TARGET_OBJECTS:game> ${STUBS_CPP} ${TWIN_SYSV_CPP})
+if(ANDROID)
+    # Android: a shared library (libtwinsanity.so) that SDLActivity loads and calls SDL_main in (entry.cpp's main, SDL_main.h)
+    add_library(twinsanity SHARED $<TARGET_OBJECTS:game> ${STUBS_CPP} ${TWIN_SYSV_CPP})
+else()
+    add_executable(twinsanity $<TARGET_OBJECTS:game> ${STUBS_CPP} ${TWIN_SYSV_CPP})
+endif()
 
 foreach(target game twinsanity)
 target_include_directories(${target} PRIVATE ${ROOT}/native/include ${ROOT}/include ${ROOT}/src/platform/native)
@@ -254,7 +312,19 @@ target_compile_options(${target} PRIVATE
     -std=gnu++2c -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-strict-aliasing -fno-delete-null-pointer-checks -fwrapv
     -ffp-contract=off -fno-strict-float-cast-overflow -Wall -Wno-invalid-offsetof -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable
     -Wno-unknown-pragmas -Wno-missing-braces -Wno-mismatched-tags)
+if(ANDROID)
+    # Android: SDL3 and (when present) FFmpeg; desktop OpenGL isn't linked (the game is drawn with Vulkan through SDL's GPU API).
+    # Gradle configures its debug variant with CMAKE_BUILD_TYPE=Debug (-O0 -g, which the NDK toolchain puts in its own flags):
+    # optimise the game anyway (the emulation is too slow at -O0 to play) and keep line tables only, since with full -g clang
+    # doesn't put the RETAIL asm labels of game/pools.h's explicit specializations on their callers, and the link fails
+    target_compile_options(${target} PRIVATE -O2 -gline-tables-only -DNDEBUG)
+    target_link_libraries(${target} PRIVATE SDL3::SDL3 PkgConfig::FFMPEG)
+    if(TWIN_NO_MOVIE)
+        target_compile_definitions(${target} PRIVATE TWIN_NO_MOVIE=1)
+    endif()
+else()
 target_link_libraries(${target} PRIVATE SDL3::SDL3 OpenGL::GL PkgConfig::FFMPEG)
+endif()
 if(WIN32)
     # MinGW lays bitfields out the Microsoft way by default; the game's (and its files') are GCC's, as on every other host
     # (native/tools/host.py gives the layout tools the same flag)
@@ -273,6 +343,9 @@ if(glslang_FOUND)
         target_compile_definitions(${target} PRIVATE TWIN_VULKAN=1)
         target_link_libraries(${target} PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits)
     endforeach()
+elseif(ANDROID)
+    message(FATAL_ERROR "Android: glslang isn't found (${TWIN_ANDROID_DEPS}/glslang-install): the Vulkan backend makes its shaders "
+        "with it (native/tools/build_android.py builds it), and Android has no desktop OpenGL to fall back to")
 else()
     message(STATUS "no glslang: OpenGL only (no Vulkan backend)")
 endif()

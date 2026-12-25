@@ -4,6 +4,10 @@
 /asm/
 /assets/
 /ghidra/
+# Disc images (bring your own; never committed)
+/*.iso
+/*.bin
+/*.img
 # splat writes it with this machine's absolute paths (nothing includes it)
 /include/include_asm.h
 

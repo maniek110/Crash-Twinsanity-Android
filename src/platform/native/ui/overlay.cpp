@@ -63,6 +63,16 @@ void LoadFonts()
         folders.push_back(std::string(base) + "fonts/");
     }
 
+#if defined(__ANDROID__)
+    // Android: MainActivity copies the bundled fonts from the APK's assets to the app's files folder (fonts/), where the
+    // settings live too; the APK's assets themselves aren't files the game can open
+    if (const char* internal = SDL_GetAndroidInternalStoragePath(); internal != nullptr && internal[0] != '\0')
+    {
+        folders.push_back(std::string(internal) + "/fonts/");
+        folders.push_back(std::string(internal) + "/Crash Twinsanity/fonts/");
+    }
+#endif
+
     // Each face's file (Fredoka's weights its static instances: native/tools/instance_fonts.py)
     const std::vector<std::string> names[static_cast<u32>(OverlayFont::Count)] = {
         {"LuckiestGuy-Regular.ttf"},

@@ -9,6 +9,11 @@
 #include "updatecheck.h"
 
 #include <SDL3/SDL.h>
+#if defined(__ANDROID__)
+// Android (src/platform/android): SDL_main.h renames main to SDL_main, the function SDLActivity's nativeRunMain looks up in
+// the app's native library and calls on SDL's thread
+#include <SDL3/SDL_main.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -192,6 +197,10 @@ int main(int argc, char** argv)
     Native::StartProfiler();
     // The system timer at 1 ms: the threads' waits (the renderer's, the audio's, the disc's) are as coarse as it otherwise
     timeBeginPeriod(1);
+#endif
+#if defined(__ANDROID__)
+    // The game's frame loop waits while the app is in the background, as Android expects of a game; it goes on where it stopped
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "1");
 #endif
     // The command line as it was given, for the log (ParseArguments takes the native build's own out)
     std::vector<char*> given(argv, argv + argc);
